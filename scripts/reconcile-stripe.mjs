@@ -15,6 +15,16 @@
  *   node --env-file=.env scripts/reconcile-stripe.mjs --pi=pi_abc          # single PI
  *   node --env-file=.env scripts/reconcile-stripe.mjs --backfill --pi=pi_abc
  *
+ *   # Repair walk-up stubs (jobs linked to pos-walkup@) using the real
+ *   # email from Stripe — dry-run report:
+ *   node --env-file=.env scripts/reconcile-stripe.mjs --relink-walkup
+ *   # ... apply the relinks:
+ *   node --env-file=.env scripts/reconcile-stripe.mjs --relink-walkup --backfill
+ *
+ * NOTE: STRIPE_SECRET_KEY must be the LIVE mode key (sk_live_...) — a test
+ * key (sk_test_...) sees only test-mode objects and will report every live
+ * charge as "resource_missing". The script warns when handed a test key.
+ *
  * Optional env vars:
  *   PAYLOAD_URL     - defaults to http://localhost:3000
  *   PAYLOAD_EMAIL / PAYLOAD_PASSWORD - admin login for the REST API
@@ -33,6 +43,7 @@ const PASSWORD = process.env.PAYLOAD_PASSWORD;
 const SINCE = process.env.STRIPE_SINCE ? Number(process.env.STRIPE_SINCE) : undefined;
 const args = process.argv.slice(2);
 const DO_BACKFILL = args.includes("--backfill");
+const DO_RELINK = args.includes("--relink-walkup");
 const PI_ARG = args.find((a) => a.startsWith("--pi="))?.slice("--pi=".length);
 
 const WALKUP_EMAIL = "pos-walkup@petportraits.ink";
@@ -132,6 +143,117 @@ function jobStubData(clientId, ch) {
   };
 }
 
+// ── Walk-up stub repair (--relink-walkup) ─────────────────────────────────
+
+/**
+ * Repairs jobs linked to the walk-up placeholder: fetches each job's Stripe
+ * PaymentIntent (expanded), derives the real customer email, and relinks the
+ * job to a find-or-created real client.
+ *
+ * Repairs the 2026-12-05 regression where payment_intent.succeeded (fired at
+ * tap time, before the customer entered their email) created the walk-up
+ * stub, and the later customer.updated with the real email was deduped away.
+ *
+ * Dry-run by default; --backfill applies the relinks.
+ */
+async function relinkWalkupJobs(token) {
+  // 1. Find the shared walk-up placeholder client.
+  const walkupRes = await fetch(
+    `${BASE_URL}/api/clients?where[email][equals]=${encodeURIComponent(WALKUP_EMAIL)}&limit=1`,
+    { headers: { Authorization: `JWT ${token}` } },
+  );
+  const walkup = (await walkupRes.json()).docs?.[0] ?? null;
+  if (!walkup) {
+    console.log("No walk-up placeholder client exists — nothing to relink.");
+    return;
+  }
+
+  // 2. List every job linked to it (paged).
+  const jobs = [];
+  let page = 1;
+  for (;;) {
+    const res = await fetch(
+      `${BASE_URL}/api/jobs?where[client][equals]=${walkup.id}&limit=100&page=${page}`,
+      { headers: { Authorization: `JWT ${token}` } },
+    );
+    const data = await res.json();
+    jobs.push(...(data.docs ?? []));
+    if (!data.hasNextPage) break;
+    page += 1;
+  }
+
+  console.log(`Walk-up jobs found: ${jobs.length}${DO_BACKFILL ? "" : "  (dry run — report only)"}\n`);
+  if (jobs.length === 0) return;
+
+  let relinked = 0;
+  let unresolved = 0;
+  for (const job of jobs) {
+    const piId = job.stripe_payment_intent_id;
+    const label = `job ${job.id} · ${piId ?? "(no PI id)"}`;
+
+    if (!piId) {
+      unresolved += 1;
+      console.log(`SKIP     ${label} — job has no stripe_payment_intent_id; relink manually in admin`);
+      continue;
+    }
+
+    // 3. Fetch the PI with customer + charge expanded for the email.
+    let pi;
+    try {
+      pi = await stripeGet(
+        `/v1/payment_intents/${piId}?expand[]=customer&expand[]=latest_charge`,
+      );
+    } catch (err) {
+      unresolved += 1;
+      console.log(`SKIP     ${label} — Stripe fetch failed: ${err.message.slice(0, 120)}`);
+      console.log(`         (if "No such payment_intent": the STRIPE_SECRET_KEY is test-mode — use the LIVE key)`);
+      continue;
+    }
+
+    const charge = pi.latest_charge ?? null;
+    const email =
+      pi.receipt_email ??
+      charge?.billing_details?.email ??
+      pi.customer?.email ??
+      null;
+    const amount = `${(pi.amount / 100).toFixed(2)} ${pi.currency.toUpperCase()}`;
+
+    if (!email) {
+      unresolved += 1;
+      console.log(`MISSING  ${label} · ${amount} — no email anywhere in Stripe; stays on walk-up`);
+      continue;
+    }
+
+    if (!DO_BACKFILL) {
+      console.log(`RELINK   ${label} · ${amount} -> ${email}`);
+      continue;
+    }
+
+    // 4. Apply: find-or-create the real client, then relink the job.
+    const client = await findOrCreateClient(token, email);
+    const updateData = {
+      client: client.id,
+      ...(typeof pi.customer === "string" ? { stripe_customer_id: pi.customer } : {}),
+    };
+    const res = await fetch(`${BASE_URL}/api/jobs/${job.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `JWT ${token}` },
+      body: JSON.stringify(updateData),
+    });
+    if (!res.ok) {
+      unresolved += 1;
+      console.log(`FAILED   ${label} -> ${email} — PATCH ${res.status}: ${(await res.text()).slice(0, 120)}`);
+      continue;
+    }
+    relinked += 1;
+    console.log(`RELINKED ${label} · ${amount} -> client ${client.id} (${email})`);
+  }
+
+  console.log(`\nRelinked: ${relinked} · Unresolved (manual): ${unresolved} · Total: ${jobs.length}`);
+  if (!DO_BACKFILL) console.log("Dry run only. Re-run with --relink-walkup --backfill to apply.");
+}
+
+
 // ─────────────────────────────────────────────────────────────────────────
 
 async function listSucceededCharges() {
@@ -169,12 +291,24 @@ function classify(ch) {
 
 async function run() {
   console.log(`\npp-crm — Stripe reconcile`);
+  if (STRIPE_KEY.startsWith("sk_test_")) {
+    console.log(`WARNING: STRIPE_SECRET_KEY is a TEST key (sk_test_...) — it sees only test-mode`);
+    console.log(`         objects. Live charges will read as "resource_missing". For the repair`);
+    console.log(`         pass, export the LIVE key (sk_live_...) from Vercel or the Stripe dashboard.`);
+  }
   console.log(`CRM: ${BASE_URL}${DO_BACKFILL ? "" : "  (dry run — no changes)"}\n`);
 
   let token = null;
   if (DO_BACKFILL) {
     token = await login();
     console.log("Authenticated to Payload.\n");
+  }
+
+  // ── Walk-up repair mode: relink placeholder jobs, then exit. ────────────
+  if (DO_RELINK) {
+    if (!token) token = await login(); // reading jobs/clients needs auth too
+    await relinkWalkupJobs(token);
+    return;
   }
 
   // Collect candidate charges

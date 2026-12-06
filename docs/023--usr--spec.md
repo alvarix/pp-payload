@@ -1,8 +1,25 @@
 # Doc 23 — USR Spec — Stripe Capture Completeness
 
-**Status:** Implementation complete — pending Alvar's verification
-**Date:** 2026-11-22
-**Response doc:** `docs/023--llm--spec.md` (technical spec: incident, root causes, design decisions)
+**Status:** Doc-23 code deployed (`bf2007c`). **Regression found 2026-12-05** (POS emails lost to walk-up stubs) — **fixed in the working tree, awaiting your commit + deploy**. Data repair for the 7 affected jobs: ready, needs the live Stripe key (step 7).
+**Date:** 2026-11-22 · regression + fix: 2026-12-05
+**Response doc:** `docs/023--llm--spec.md` (technical spec: incidents, root causes, design decisions)
+
+### Where we are
+
+| Step | Status | Observed result |
+| --- | --- | --- |
+| 1. Stripe webhook registration | ⏭ Deferred by Alvar | `/api/stripe/checkout` is live code but Stripe doesn't send it events yet |
+| 2. Vercel secret | ⏭ Deferred with step 1 | Same — nothing breaks; online auto-capture off |
+| 3. Backup + duplicate check + migration | ✅ Done 2026-11-22 | 477/478 duplicate resolved (477 deleted); index `jobs_stripe_payment_intent_id_unique_idx` verified |
+| 4. Smoke test | ⏳ Blocked on 1+2 | — |
+| 5. Backfill $163.31 + 6. full-history scan | ⏳ Ready to run | Script ready |
+| Commit + deploy of doc-23 work | ✅ Alvar did it himself as `bf2007c` | **Deployed the walk-up bug with it** — see below |
+| **2026-12-05 regression + fix** | ✅ Fixed in working tree, ⏳ **awaiting commit + deploy** | All ~8 POS sales 2026-12-05 (jobs 497–503) recorded as `pos-walkup@` — client emails lost. Root cause: event-order race; `payment_intent.succeeded` fires at the tap, before the customer types their email, so the stub was created with the placeholder and the later `customer.updated` (carrying the real email) was deduped away. Fixed: dedupe now UPGRADES a walk-up stub when a later event brings an email. 141/141 tests pass |
+| 7. Repair the 7 walk-up jobs | ⏳ Ready — **needs the LIVE Stripe key** | `--relink-walkup` script mode added; dry-run prints what would change, `--backfill` applies. Local `.env` holds a **test** key (verified: live PIs read `resource_missing`) |
+
+Related fix same day: the recurring "New intake: Fluffy" emails were the test
+suite making real Brevo calls — mocked now (`docs/023--llm--spec.md` §Related
+fix). Expect no more of them.
 
 ---
 
@@ -248,6 +265,70 @@ node --env-file=.env scripts/reconcile-stripe.mjs --backfill
 **Optional flags.** `STRIPE_SINCE=<unix timestamp>` (env var) limits the
 scan to charges after that date, e.g. only sales from June onward:
 `STRIPE_SINCE=$(date -j -f "%Y-%m-%d" "2026-06-01" +%s)`.
+
+### Step 7 — Repair the walk-up jobs (2026-12-05 regression, NEW)
+
+**What it is.** The bug this doc shipped with: for a POS sale where the
+customer types their email **after** the tap, Stripe fires the
+"payment succeeded" event **before** the email exists. The code created the
+record immediately with the placeholder (`pos-walkup@petportraits.ink`),
+and when the "customer added their email" event arrived moments later, the
+duplicate-check said "record already exists — skip." So the real email never
+landed. Every POS sale on 2026-12-05 (7 jobs, 497–503 — including
+`lokiyellowlab@gmail.com`) got recorded as the placeholder.
+
+**What was done about it.** Two things, both done except where noted:
+1. **Code fix (done, in the working tree, needs commit + deploy):** the
+   duplicate-check now upgrades instead of skipping — when the later event
+   carries a real email and the existing job is on the placeholder, the job
+   is re-linked to the real client automatically. Future sales self-heal.
+2. **Data repair (script ready, you run it):** the reconcile script gained a
+   `--relink-walkup` mode that takes each placeholder job, reads its real
+   email straight from Stripe, and re-links the job to the real client.
+
+**Exactly what to do.**
+
+```bash
+# terminal 1 — the CRM server
+pnpm dev
+
+# terminal 2 — report only, changes NOTHING:
+node --env-file=.env scripts/reconcile-stripe.mjs --relink-walkup
+
+# Review the printed list — each line shows: job id · payment intent ·
+# amount -> the real email it will relink to. Then apply:
+node --env-file=.env scripts/reconcile-stripe.mjs --relink-walkup --backfill
+
+# Verify: rerun the report — expect "Walk-up jobs found: 0".
+# Or in admin: Jobs 497–503 now show the real client names.
+```
+
+**The one catch — the key.** The repair reads each job's real email from
+Stripe's **live** records. Your local `.env` holds a **test-mode** key
+(verified: every live payment intent reads "No such payment_intent" under
+it). The script warns you when it sees a test key. You need the **live**
+key (`sk_live_...`) — copy it from Vercel → Settings → Environment
+Variables → `STRIPE_SECRET_KEY`, or reveal it in the Stripe dashboard
+(Developers → API keys). **Never paste it into the chat or any file that
+gets committed** — export it in your shell for the run:
+
+```bash
+STRIPE_SECRET_KEY=sk_live_... \
+  node --env-file=.env scripts/reconcile-stripe.mjs --relink-walkup
+# (the env var wins over the .env value)
+```
+
+**Expected result.** 7 lines like `RELINKED job 503 · pi_3UjQNR... ·
+163.31 USD -> client <id> (lokiyellowlab@gmail.com)`; rerun shows 0
+walk-up jobs; the POS notification emails for future sales show the real
+client email again.
+
+**After that: commit + deploy the code fix** — it is in the working tree,
+uncommitted. Suggested message:
+`fix(stripe): relink walk-up stubs when the real email arrives (event-order race)`.
+Deploy first, then run the repair — order does not matter for the repair
+itself (it reads Stripe, not the webhook), but deploying first means any
+sale occurring meanwhile self-heals.
 
 ---
 

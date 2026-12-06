@@ -42,6 +42,8 @@ export interface CaptureResult {
   job: Job | null;
   /** True when a Job already existed for this payment — nothing was created. */
   duplicate: boolean;
+  /** True when an existing walk-up stub was relinked to the real client. */
+  relinked: boolean;
 }
 
 /**
@@ -154,7 +156,48 @@ export async function capturePaymentStub(
     checkoutSessionId: data.checkoutSessionId,
   });
   if (existing) {
-    return { job: existing, duplicate: true };
+    // ── Enrichment (event-order race fix, 2026-12-05) ─────────────────────
+    // `payment_intent.succeeded` fires at the tap, BEFORE the customer
+    // enters their email on the terminal — so the stub gets created with
+    // the walk-up placeholder. The later `customer.updated` / `invoice.updated`
+    // arrives carrying the real email. Dedupe alone would skip it and the
+    // real email would be lost forever (jobs 497–503, 2026-12-05: every POS
+    // sale recorded as pos-walkup@). Dedupe with strictly-better data must
+    // UPGRADE, not skip: relink the stub to the real client.
+    if (data.email) {
+      const walkup = await payload.find({
+        collection: "clients",
+        where: { email: { equals: WALKUP_CLIENT_EMAIL } },
+        limit: 1,
+      });
+      const walkupId = walkup.docs[0]?.id;
+      const existingClientId =
+        typeof existing.client === "number"
+          ? existing.client
+          : existing.client?.id;
+
+      if (walkupId && existingClientId === walkupId) {
+        const realClient = await findOrCreateClient(payload, {
+          email: data.email,
+        });
+        const updateData = {
+          client: realClient.id,
+          ...(data.customerId ? { stripe_customer_id: data.customerId } : {}),
+        };
+
+        const job = await payload.update({
+          collection: "jobs",
+          id: existing.id,
+          data: updateData,
+        });
+        console.log(
+          `[stripe-capture] Relinked job ${existing.id} from walk-up placeholder to ${data.email}`,
+        );
+        return { job, duplicate: false, relinked: true };
+      }
+    }
+
+    return { job: existing, duplicate: true, relinked: false };
   }
 
   // ── Client ─────────────────────────────────────────────────────────────
@@ -213,7 +256,7 @@ export async function capturePaymentStub(
 
   try {
     const job = await payload.create({ collection: "jobs", data: jobData });
-    return { job, duplicate: false };
+    return { job, duplicate: false, relinked: false };
   } catch (err) {
     // 23505 = unique_violation. The unique index on stripe_payment_intent_id
     // is the last-line backstop for the webhook/form create race: both
@@ -224,7 +267,7 @@ export async function capturePaymentStub(
         paymentIntentId: data.paymentIntentId,
         checkoutSessionId: data.checkoutSessionId,
       });
-      if (existingJob) return { job: existingJob, duplicate: true };
+      if (existingJob) return { job: existingJob, duplicate: true, relinked: false };
     }
     throw err;
   }

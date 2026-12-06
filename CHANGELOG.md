@@ -4,6 +4,32 @@ Notable changes to `pp-v2`. Dates in YYYY-MM-DD.
 
 ## Unreleased
 
+### Fix — POS emails lost to walk-up stubs (event-order race)
+
+**Regression shipped in `bf200c`** (reported by Alvar 2026-12-05): every POS
+sale from 2026-12-05 — 7 jobs, 497–503, including `lokiyellowlab@gmail.com`
+(`pi_3UjQNRKsvaxLGOVJ27MXQF6W`) — recorded as `pos-walkup@petportraits.ink`.
+Client emails stopped appearing in the CRM and the POS notification emails.
+
+- **Root cause.** For an emailed POS sale, Stripe fires
+  `payment_intent.succeeded` at the tap, **before** the customer types their
+  email. The walk-up capture change made that event create the placeholder
+  stub immediately; the later `customer.updated` (carrying the real email)
+  hit the dedupe and was skipped. The dedupe built to prevent duplicates ate
+  the enrichment event.
+- **Fix.** `capturePaymentStub()` now relinks: in the dedupe branch, if the
+  existing job is on the walk-up placeholder and the incoming event carries
+  an email, the job is re-linked to a find-or-created real client (plus
+  `stripe_customer_id`). `CaptureResult` gains `relinked`. Verified against
+  Stripe: all 7 affected PIs carry a customer email, so all 7 are recoverable.
+- **Repair.** `scripts/reconcile-stripe.mjs` gains `--relink-walkup`
+  (dry-run report; `--backfill` applies) for the existing 7 records, plus a
+  test-key warning: the local `.env` `STRIPE_SECRET_KEY` is **test mode** —
+  live PIs read `resource_missing` under it, so the repair run needs the
+  live key (`sk_live_...`), never pasted into chat.
+- Tests: 4 new unit tests for the relink path; full suite **141/141**;
+  `tsc --noEmit` clean. Deploy of this fix pending Alvar's commit.
+
 ### Stripe capture completeness — every transaction enters the CRM
 
 Incident: `pi_3UeJm9KsvaxLGOVJ2nHV3Ojl` (USD 163.31, Tap-to-Pay key-in custom amount,
@@ -43,6 +69,39 @@ Manual steps still open (Alvar): Stripe webhook endpoint
 `/api/stripe/checkout` + secret in Vercel, backup + duplicate-check +
 `pnpm payload migrate`, `stripe trigger checkout.session.completed`
 verification, and the backfill of the missing $163.31.
+
+Manual steps status (2026-11-22): backup done; duplicate pre-check found
+**one** real duplicate — `pi_3UXAmtKsvaxLGOVJ2idX2Y5s` on jobs 477 + 478, a
+single $75 sale (pet Guthrie) submitted twice through the intake form; 477
+(the poorer copy, no photos) deleted with Alvar's approval, 478 verified
+intact; migration applied and verified (`jobs_stripe_payment_intent_id_unique_idx`
+exists, `payload_migrations` records it).
+
+**Deferred by Alvar:** Stripe webhook registration for `/api/stripe/checkout`
+and the `STRIPE_CHECKOUT_WEBHOOK_SECRET` Vercel var. The endpoint is deployed
+code but inactive until then — online pay-but-never-submit capture stays off.
+POS capture, intake reconciliation, and the backfill script work regardless.
+
+Still pending: commit + deploy (awaiting approval), Stripe CLI smoke test
+(blocked on the registration), and the backfill scan of `pi_3UeJm...` +
+full history (script + migration ready).
+
+### Test suite no longer emails admin on every run
+
+Root-caused the recurring "New intake: Fluffy (Mallory Forger)" emails Alvar
+received every couple of weeks: `tests/int/intake-route.int.spec.ts` runs the
+real `/api/intake` handler with the Mallory Forger fixture (deliberate
+attacker-themed names for the forged-fields test). Payload and Stripe are
+mocked — no production data is touched (verified: no such rows in `clients`)
+— but `@/lib/email` was not, so each run made a real Brevo call with the live
+key and emailed `hi@pets.ink`. The 2026-11-22 09:54 AM email matches that
+morning's full-suite run at 09:54:35.
+
+Fix: `vi.mock('@/lib/email')` in the spec. Verified 4/4 passing, 1.4s → 20ms
+(the real HTTP call is gone). Audited the rest: `email.int.spec.ts` stubs
+global fetch (clean), e2e specs intercept all intake routes (clean),
+`api.int.spec.ts` touches no email path (clean). No more Fluffy emails —
+the test no longer sends anything.
 
 ### Install and typecheck gates repaired
 

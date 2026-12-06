@@ -44,6 +44,38 @@ cause — the missing email was.
 | No `checkout.session.completed` handler | Online payments depended entirely on the customer submitting `/intake` |
 | No reconciliation in `/api/intake` | A form submission after a webhook stub would have created a duplicate Job |
 
+## Regression incident 2026-12-05 — POS emails lost to the walk-up stub
+
+**Reported by Alvar:** "client emails are no longer being recorded in emails or crm." All POS
+sales from 2026-12-05 (~8) — including `lokiyellowlab@gmail.com`
+(`pi_3UjQNRKsvaxLGOVJ27MXQF6W`) — recorded as `pos-walkup@petportraits.ink`
+(jobs 497–503, all linked to placeholder client 619).
+
+**Root cause — an event-order race this pass created.** For an emailed POS sale,
+Stripe fires `payment_intent.succeeded` **at the tap**, before the customer
+types their email. The old code returned `null` for email-less PIs and waited
+for `customer.updated` (which carries the email). This pass made email-less PIs
+create the walk-up stub immediately. The later `customer.updated` then hit the
+dedupe — `duplicate: true` — and **skipped**, so the real email never landed.
+The dedupe built to prevent duplicates ate the enrichment event. Verified in
+Stripe: all 7 PIs carry a customer + `receipt_email`/customer email.
+
+**Fix — dedupe with strictly-better data must UPGRADE, not skip.**
+`capturePaymentStub()` now checks, in the dedupe branch, whether the existing
+job is linked to the walk-up placeholder and the incoming event carries an
+email — if so, it relinks the job to a find-or-created real client (and
+back-fills `stripe_customer_id`), returning `relinked: true`. `CaptureResult`
+gains `relinked`. `scripts/reconcile-stripe.mjs` gains `--relink-walkup`
+(dry-run report; `--backfill` applies) to repair the 7 existing records, plus
+a test-key warning (`sk_test_` keys see only test-mode objects — live PIs
+read as `resource_missing`, which is exactly what the diagnosis run showed).
+
+**Expected results after the fix + repair:** a POS tap creates the stub
+immediately (walk-up if no email yet); the email event upgrades it in place;
+no duplicate job is created; the 7 walk-up jobs from 2026-12-05 relink to real
+clients after running the repair; future emailed POS sales record the real
+email in both CRM and the admin notification.
+
 ## Changes
 
 | File | Change |
@@ -131,13 +163,41 @@ unique index will fail to build.
 > Click-by-click versions of every step in this checklist live in
 > [`docs/023--usr--spec.md`](023--usr--spec.md) — use that as the working
 > checklist.
+## Steps taken (execution log)
+
+Chronological record of what was actually done, with the observed result of
+each step. "Expected" is what the plan said should happen; "Result" is what
+was measured.
+
+| # | Step | Expected | Result |
+| --- | --- | --- | --- |
+| 1 | Backup (`./db-backups/db-backup.sh`) | Non-empty dump in `db-backups/` | ✅ Done by Alvar (2026-11-22) |
+| 2 | Target + `migrate:status` | Port 5432; 17 applied; only `20261122_...` pending | ✅ Observed exactly that (17 Yes, 1 No) |
+| 3 | Duplicate pre-check (SQL) | 0 rows | ❌ **1 duplicate found** — `pi_3UXAmtKsvaxLGOVJ2idX2Y5s` on jobs 477 + 478 |
+| 3a | Investigate the duplicate | One real sale, double-submitted | ✅ Same client (605), same session (`cs_live_b1mc...`), same $75, pet Guthrie; 478 has personality + 5 photos, 477 has neither |
+| 3b | Resolve: delete 477 (Alvar approved) | 1 row deleted; pre-check clean | ✅ `DELETE 1` returned; cascade took 477's pet + payment entry; pre-check 0 rows; 478 verified intact |
+| 4 | `pnpm payload migrate` | Index created, migration recorded | ✅ Done by Alvar; verified: `jobs_stripe_payment_intent_id_unique_idx` in `pg_indexes`, newest `payload_migrations` row = `20261122_000000_unique_stripe_payment_intent` |
+| 5 | Stripe webhook registration + Vercel secret | Endpoint `/api/stripe/checkout` live | ⏭ **Deferred by Alvar** — the endpoint exists in code but Stripe doesn't know its URL; online-payment auto-capture (pay-but-never-submit-the-form) stays off until done. Nothing breaks in the meantime; POS capture + intake reconciliation + backfill script all work regardless. Revisit: any time, 10 min, see `023--usr--spec.md` steps 4–5 |
+| 6 | Commit + deploy | `feat(stripe): ...` pushed, Vercel deploy | ✅ Committed + deployed by Alvar as `bf2007c` (2026-11-22 evening). **Deployed the walk-up bug with it** — see the regression section below |
+| 7 | Smoke test (`stripe trigger checkout.session.completed`) | Delivery 200 | ⏳ Blocked on 5 (endpoint not registered) |
+| 8 | Backfill `pi_3UeJm...` + full-history scan | 1 missing (the $163.31); then 0 | ⏳ Pending — script + migration are ready |
+| 9 | **2026-12-05 regression discovered** (Alvar): all ~8 POS sales that day recorded as `pos-walkup@` — client emails lost | Emails recorded per sale | ❌ Jobs 497–503 all on placeholder client 619, including `lokiyellowlab@gmail.com` (`pi_3UjQNR...`). Event-order race — see "Regression incident 2026-12-05" section |
+| 10 | Fix: relink-on-dedupe in `capturePaymentStub()` + `relinked` flag | Later email event upgrades the walk-up stub | ✅ Code done + unit-tested (19 passing in the two stripe suites); 141/141 full suite; `tsc` clean. **Awaiting commit + deploy** |
+| 11 | Repair data: `--relink-walkup` script mode | 7 jobs relinked to real clients | ⏳ Ready — **requires the LIVE Stripe key** (`sk_live_...`); local `.env` holds a test key (verified: live PIs read `resource_missing`). Alvar runs it — see usr spec step 7 |
+
 ## Verification
 
-- `tsc --noEmit` clean.
-- `vitest`: 15/15 passing (`stripe-pos.test.ts` 6, `stripe-capture.test.ts` 9).
+- `tsc --noEmit` clean (re-verified 2026-12-05 after the relink fix).
+- `vitest` full suite: **141/141 passing across 13 files** (2026-12-05),
+  including 19 in the two stripe suites — 4 new tests cover the relink path:
+  relink on later email, duplicate stays when job already has a real client,
+  duplicate stays when no email arrives, and plain create when no job exists.
 - Reconcile script dry run against live DB: to be run by Alvar (needs
   `PAYLOAD_*` credentials + Stripe key).
 - E2E webhook test is manual (Stripe CLI trigger) — see checklist above.
+- The 2026-12-05 regression itself was verified by direct DB inspection
+  (7 walk-up jobs) + Stripe API cross-check (all 7 PIs carry a customer
+  email).
 
 ## Confidence assessment — will this break anything?
 
@@ -223,6 +283,40 @@ checklist.
   reconcile scan is the audit; open question 2 covers scheduling it.
 - The `customer.updated` 120-second window is kept as-is: still the primary
   path for emailed taps; email-less taps now have the fallback they lacked.
+
+## Related fix — the recurring "New intake: Fluffy" emails
+
+**Root-caused 2026-11-22, same day.** Alvar reported receiving an email every
+couple of weeks: `New intake: Fluffy (Mallory Forger)`, a fake-looking name.
+
+**Diagnosis.** Not a spammer, not a repeat visitor: it was the test suite
+emailing for real. `tests/int/intake-route.int.spec.ts` POSTs a fixture
+(`Mallory Forger` / `mallory@example.com` / pet `Fluffy` — deliberate
+attacker-themed names for the forged-fields test) through the real route
+handler. The route's `payload` and `stripe` dependencies are mocked, so
+nothing touches production data (verified: 0 rows for `mallory@example.com`
+or `real@example.com` in `clients`). But `@/lib/email` was **not** mocked, so
+`sendIntakeNotification()` made a real Brevo API call with the real key from
+`.env` → a genuine email to admin `hi@pets.ink` on every `pnpm test:int`
+run. The email Alvar received at 2026-11-22 09:54 AM matches that morning's
+full-suite run at 09:54:35.
+
+**Fix.** One mock in the spec:
+
+```ts
+vi.mock('@/lib/email', () => ({
+  sendIntakeNotification: vi.fn(async () => {}),
+}))
+
+``` 
+
+**Verified.** 4/4 tests pass, run time 1.4s → 20ms (the real HTTP call is
+gone). Also audited for the same leak: `tests/int/lib/email.int.spec.ts`
+stubs global `fetch` (clean); e2e specs intercept all intake routes in-browser
+(clean); `api.int.spec.ts` touches no email path (clean).
+
+**Expected result from here on:** no more Fluffy emails — not because
+something was suppressed, but because the test no longer sends anything.
 
 ## Out of scope
 

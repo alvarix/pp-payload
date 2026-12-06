@@ -25,6 +25,14 @@ vi.mock('payload', () => ({
 
 vi.mock('@payload-config', () => ({ default: {} }))
 
+// Mock the email lib — otherwise every test run makes a REAL Brevo API call
+// with the real key from .env and emails admin hi@pets.ink a fake
+// "New intake: Fluffy" (the fixture pet). This was the source of the
+// recurring mystery emails (root-caused 2026-11-22, doc 023).
+vi.mock('@/lib/email', () => ({
+  sendIntakeNotification: vi.fn(async () => {}),
+}))
+
 // Import after mocks
 import { POST } from '@/app/api/intake/route'
 

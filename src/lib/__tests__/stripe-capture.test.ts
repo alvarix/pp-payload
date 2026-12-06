@@ -1,7 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import type Stripe from "stripe";
+import type { Payload } from "payload";
 import {
 	extractCaptureFromSession,
+	capturePaymentStub,
 	resolveJobType,
 	resolveDeliveryMethod,
 	WALKUP_CLIENT_EMAIL,
@@ -95,5 +97,109 @@ describe("resolveJobType / resolveDeliveryMethod", () => {
 		// One constant, not per-payment fakes — per-payment placeholder emails
 		// would fragment the CRM into unmergeable single-use clients.
 		expect(WALKUP_CLIENT_EMAIL).toBe("pos-walkup@petportraits.ink");
+	});
+});
+
+describe("capturePaymentStub — walk-up relink (event-order race fix)", () => {
+	const realEmail = "buyer@example.com";
+
+	/** Fake Payload routing `find` on collection + email, recording `update`. */
+	function makeFakePayload(opts: {
+		existingJob?: Record<string, unknown>;
+		walkupClientId?: number;
+	}) {
+		const calls = {
+			create: [] as string[],
+			update: [] as Array<{ collection: string; id: number; data: Record<string, unknown> }>,
+		};
+		const payload = {
+			find: vi.fn(async ({ collection, where }: { collection: string; where?: { email?: { equals?: string } } }) => {
+				if (collection === "jobs") {
+					return { docs: opts.existingJob ? [opts.existingJob] : [] };
+				}
+				if (collection === "clients" && where?.email?.equals === WALKUP_CLIENT_EMAIL) {
+					return { docs: [{ id: opts.walkupClientId ?? 619 }] };
+				}
+				return { docs: [] };
+			}),
+			create: vi.fn(async ({ collection }: { collection: string }) => {
+				calls.create.push(collection);
+				return { id: collection === "jobs" ? 500 : 700 };
+			}),
+			update: vi.fn(async ({ collection, id, data }: { collection: string; id: number; data: Record<string, unknown> }) => {
+				calls.update.push({ collection, id, data });
+				return { id, ...data };
+			}),
+		};
+		return { payload: payload as unknown as Payload, calls };
+	}
+
+	const baseInput = {
+		email: realEmail,
+		amountCents: 16331,
+		currency: "usd",
+		paymentIntentId: "pi_race_test",
+		checkoutSessionId: null,
+		customerId: "cus_test",
+		metadata: {},
+		source: "pos" as const,
+	};
+
+	it("relinks a walk-up stub when the real email arrives on a later event", async () => {
+		// Stub exists from payment_intent.succeeded (tap time, no email yet).
+		const { payload, calls } = makeFakePayload({
+			existingJob: { id: 503, stripe_payment_intent_id: "pi_race_test", client: 619 },
+			walkupClientId: 619,
+		});
+
+		const result = await capturePaymentStub(payload, baseInput);
+
+		expect(result.relinked).toBe(true);
+		expect(result.duplicate).toBe(false);
+		// The job was updated onto a client created for the real email.
+		expect(calls.update).toContainEqual(
+			expect.objectContaining({
+				collection: "jobs",
+				id: 503,
+				data: expect.objectContaining({ client: 700, stripe_customer_id: "cus_test" }),
+			}),
+		);
+	});
+
+	it("stays duplicate (no relink) when the existing job already has a real client", async () => {
+		const { payload, calls } = makeFakePayload({
+			existingJob: { id: 503, stripe_payment_intent_id: "pi_race_test", client: 888 },
+			walkupClientId: 619,
+		});
+
+		const result = await capturePaymentStub(payload, baseInput);
+
+		expect(result.duplicate).toBe(true);
+		expect(result.relinked).toBe(false);
+		expect(calls.update.filter((u) => u.collection === "jobs")).toEqual([]);
+	});
+
+	it("stays duplicate when the later event carries no email either", async () => {
+		const { payload, calls } = makeFakePayload({
+			existingJob: { id: 503, stripe_payment_intent_id: "pi_race_test", client: 619 },
+			walkupClientId: 619,
+		});
+
+		const result = await capturePaymentStub(payload, { ...baseInput, email: null });
+
+		expect(result.duplicate).toBe(true);
+		expect(result.relinked).toBe(false);
+		expect(calls.update.filter((u) => u.collection === "jobs")).toEqual([]);
+	});
+
+	it("creates a new stub linked to the real client when no job exists", async () => {
+		const { payload, calls } = makeFakePayload({ walkupClientId: 619 });
+
+		const result = await capturePaymentStub(payload, baseInput);
+
+		expect(result.duplicate).toBe(false);
+		expect(result.relinked).toBe(false);
+		// One client create (real email) + one job create.
+		expect(calls.create).toEqual(["clients", "jobs"]);
 	});
 });
