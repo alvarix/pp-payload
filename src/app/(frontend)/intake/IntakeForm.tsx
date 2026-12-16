@@ -632,11 +632,11 @@ export function IntakeForm({ prefill, stripeSessionId }: IntakeFormProps) {
           <p className="text-sm text-stone-400">
             Please DM photos on Instagram to{" "}
             <a
-              href="https://instagram.com/alvar.nyc"
+              href="https://instagram.com/petportraits.ink"
               target="_blank"
               className="underline text-stone-300 hover:text-white"
             >
-              @alvar.nyc
+              @petportraits.ink
             </a>{" "}
             or email{" "}
             <a
