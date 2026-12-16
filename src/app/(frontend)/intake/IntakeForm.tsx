@@ -500,8 +500,8 @@ export function IntakeForm({ prefill, stripeSessionId }: IntakeFormProps) {
         <div className="mt-4">
           <label className="block text-sm font-medium mb-2 text-stone-300">
             <strong className="text-stone-100">Photos</strong>: DM me on Instagram{" "}
-            <a href="https://instagram.com/alvar.nyc" target="_blank" className="underline text-stone-300 hover:text-white">
-              @alvar.nyc
+            <a href="https://instagram.com/petportraits.ink" target="_blank" className="underline text-stone-300 hover:text-white">
+              @petportraits.ink
             </a>{" "}
             or upload below.
             <br />
